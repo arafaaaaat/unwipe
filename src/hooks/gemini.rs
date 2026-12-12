@@ -1,0 +1,1 @@
+// shortcut: Gemini CLI hook adapter is scheduled for Phase 5 in PLAN.md.
