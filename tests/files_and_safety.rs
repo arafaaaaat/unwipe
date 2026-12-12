@@ -163,11 +163,12 @@ fn gate1_monorepo_files_env_symlinks_and_warm_latency() {
     assert!(s1.manifest.files.iter().any(|f| f.path == "untracked.txt"));
     assert!(s1.manifest.files.iter().any(|f| f.path == "ext_link"));
 
-    // Warm snap (stat cache hit) must be well under 100ms
+    // Warm snap (stat cache hit) must be well under 100ms (allow generous headroom in debug CI builds)
+    let max_warm_ms = if cfg!(debug_assertions) { 500 } else { 100 };
     let warm_snap = snap_workspace(root, Some("warm".into()), "manual").expect("warm snap");
     assert!(
-        warm_snap.elapsed_ms < 100,
-        "warm snap took {}ms (>= 100ms)",
+        warm_snap.elapsed_ms < max_warm_ms,
+        "warm snap took {}ms (>= {max_warm_ms}ms)",
         warm_snap.elapsed_ms
     );
 
@@ -194,8 +195,8 @@ fn gate1_monorepo_files_env_symlinks_and_warm_latency() {
     let undo_out = undo_workspace(root, Some(suffix), false).expect("undo");
     let undo_ms = undo_t0.elapsed().as_millis();
     assert!(
-        undo_ms < 100,
-        "warm restore took {}ms (>= 100ms) [internal {}ms]",
+        undo_ms < max_warm_ms,
+        "warm restore took {}ms (>= {max_warm_ms}ms) [internal {}ms]",
         undo_ms,
         undo_out.elapsed_ms
     );

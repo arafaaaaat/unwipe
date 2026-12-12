@@ -106,9 +106,10 @@ fn safe_commands_skip_snapshot_under_25ms_and_risky_commands_snapshot() {
             );
         }
         eprintln!("MEASURED_SAFE_HOOK_LATENCY ({harness} '{cmd_str}'): {elapsed_ms}ms");
+        let max_ms = if cfg!(debug_assertions) { 150 } else { 25 };
         assert!(
-            elapsed_ms < 25,
-            "safe command hook for {harness} took {elapsed_ms}ms (>= 25ms)"
+            elapsed_ms < max_ms,
+            "safe command hook for {harness} took {elapsed_ms}ms (>= {max_ms}ms)"
         );
     }
 

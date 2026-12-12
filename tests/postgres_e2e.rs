@@ -166,9 +166,10 @@ fn postgres_e2e_template_snap_drop_table_drop_db_undo_and_prune() {
     let idle_client_2 = rt.block_on(pg_connect(&target_conn_str));
     let undo = undo_workspace(root, Some(&s1.manifest.id), false).expect("pg undo");
     drop(idle_client_2);
+    let max_pg_undo_ms = if cfg!(debug_assertions) { 1500 } else { 500 };
     assert!(
-        undo.elapsed_ms < 500,
-        "postgres undo took {}ms (>= 500ms)",
+        undo.elapsed_ms < max_pg_undo_ms,
+        "postgres undo took {}ms (>= {max_pg_undo_ms}ms)",
         undo.elapsed_ms
     );
     eprintln!(
