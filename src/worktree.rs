@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 
-use crate::config::{Config, DatabaseConfig, is_env_filename};
+use crate::config::{Config, DatabaseConfig, is_env_filename, is_excluded_rel};
 use crate::drivers::files::{normalize_rel_path, validate_safe_rel_path};
 use crate::drivers::pg_url::{PgTarget, rewrite_url_database, sanitize_pg_db_name};
 use crate::drivers::postgres::{branch_postgres_db, drop_postgres_db, resolve_pg_target};
@@ -17,7 +17,9 @@ use crate::git::{
 use crate::manifest::{Index, PgBranchClone, WorktreeRecord};
 use crate::storage::cow::atomic_write_bytes;
 use crate::storage::lock::UnwipeLock;
-use crate::storage::{WORKTREES_DIR_NAME, ensure_private_dir, unwipe_dir};
+use crate::storage::{
+    WORKTREES_DIR_NAME, ensure_private_dir, require_initialized_unwipe, unwipe_dir,
+};
 
 /// Validate `<NAME>` against argument-injection / path-traversal patterns and normalize
 /// into a safe lowercase slug matching `^[a-z0-9_]+$`.
@@ -109,13 +111,6 @@ fn resolve_worktree_target_dir(
         );
     }
     Ok(target)
-}
-
-fn is_excluded_rel(rel: &Path, exclude: &[String]) -> bool {
-    rel.components().any(|c| {
-        let s = c.as_os_str().to_string_lossy();
-        s == ".unwipe" || s == ".git" || exclude.iter().any(|ex| ex == s.as_ref())
-    })
 }
 
 fn discover_env_files(canonical_root: &Path, config: &Config) -> Result<Vec<String>> {
@@ -282,7 +277,7 @@ pub fn create_worktree(
 ) -> Result<WorktreeRecord> {
     let canonical_root = fs::canonicalize(root)
         .with_context(|| format!("failed to canonicalize {}", root.display()))?;
-    let unwipe = unwipe_dir(&canonical_root);
+    let unwipe = require_initialized_unwipe(&canonical_root)?;
     let _lock = UnwipeLock::acquire(&unwipe)?;
 
     let config = Config::load(&unwipe)?;
@@ -386,9 +381,13 @@ pub fn create_worktree(
             db_labels.push(format!("sqlite:{db_name} ({rel})"));
         }
 
-        // 3. Branch configured PostgreSQL DBs and collect per-env-file URL rewrites.
-        let mut pg_clones = Vec::with_capacity(pg_plans.len());
+        // 3. Branch unique configured PostgreSQL DBs and collect per-env-file URL rewrites.
+        let mut pg_clones = Vec::new();
+        let mut branched_targets = HashSet::new();
         for plan in &pg_plans {
+            if !branched_targets.insert(plan.target.dedup_key()) {
+                continue;
+            }
             branch_postgres_db(&plan.target, &plan.cloned_db)?;
             created_pg.push((plan.target.clone(), plan.cloned_db.clone()));
             db_labels.push(format!(
@@ -535,7 +534,7 @@ fn find_worktree_key(
 pub fn remove_worktree(root: &Path, name_or_path: &str) -> Result<WorktreeRecord> {
     let canonical_root = fs::canonicalize(root)
         .with_context(|| format!("failed to canonicalize {}", root.display()))?;
-    let unwipe = unwipe_dir(&canonical_root);
+    let unwipe = require_initialized_unwipe(&canonical_root)?;
     let _lock = UnwipeLock::acquire(&unwipe)?;
 
     let config = Config::load(&unwipe)?;

@@ -15,6 +15,7 @@ use crate::cli::{Harness, InstallTarget};
 use crate::drivers::files::snap_workspace;
 use crate::error::UnwipeError;
 use crate::storage::cow::atomic_write_bytes;
+use crate::storage::find_initialized_root;
 
 pub const MAX_HOOK_STDIN_BYTES: usize = 1_048_576;
 
@@ -120,33 +121,44 @@ pub fn resolve_project_dir_with(
     env_vars: &[&str],
     env_first: bool,
 ) -> Result<PathBuf> {
-    let from_env = || -> Option<PathBuf> {
-        for var in env_vars {
-            if let Ok(dir) = std::env::var(var)
-                && !dir.trim().is_empty()
-            {
-                return Some(PathBuf::from(dir));
-            }
-        }
-        None
-    };
-    let from_payload = || -> Option<PathBuf> {
-        payload
-            .get("cwd")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let payload_cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let env_dirs = env_vars.iter().filter_map(|var| {
+        std::env::var(var)
+            .ok()
+            .filter(|dir| !dir.trim().is_empty())
             .map(PathBuf::from)
-    };
+    });
 
     if env_first {
-        if let Some(p) = from_env().or_else(from_payload) {
-            return Ok(p);
+        candidates.extend(env_dirs);
+        if let Some(dir) = payload_cwd {
+            candidates.push(dir);
         }
-    } else if let Some(p) = from_payload().or_else(from_env) {
-        return Ok(p);
+    } else {
+        if let Some(dir) = payload_cwd {
+            candidates.push(dir);
+        }
+        candidates.extend(env_dirs);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
     }
 
-    std::env::current_dir().context("failed to determine current directory")
+    for candidate in &candidates {
+        if let Some(root) = find_initialized_root(candidate) {
+            return Ok(root);
+        }
+    }
+
+    candidates
+        .into_iter()
+        .next()
+        .context("failed to determine current directory")
 }
 
 /// Idempotently merge a hook entry `{ matcher?, hooks: [{ type: "command", command }] }`

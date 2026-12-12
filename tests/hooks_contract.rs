@@ -42,6 +42,10 @@ fn run_hook_with_stdin(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_unwipe"));
     cmd.args(args)
         .current_dir(cwd)
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("GEMINI_PROJECT_DIR")
+        .env_remove("GEMINI_CWD")
+        .env_remove("CODEX_PROJECT_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -177,6 +181,42 @@ fn malformed_stdin_gemini_stdout_contract_and_codex_strict_exit_2() {
     assert_eq!(c_strict.status.code(), Some(2));
     assert!(c_strict.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&c_strict.stderr).trim().is_empty());
+    assert!(
+        !root.join(".unwipe").exists(),
+        "failing pre-tool hook on uninitialized directory must not create .unwipe/"
+    );
+}
+
+#[test]
+fn subdirectory_hook_finds_repo_root_without_creating_nested_unwipe() {
+    let dir = setup_initialized_repo();
+    let root = dir.path();
+    let sub = root.join("apps/web");
+    fs::create_dir_all(&sub).expect("create apps/web");
+    fs::write(sub.join("schema.prisma"), "// prisma schema\n").expect("write schema");
+
+    let payload = serde_json::to_vec(&json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": "npx prisma migrate reset --force" },
+        "cwd": sub.to_string_lossy()
+    }))
+    .unwrap();
+    let (out, _) = run_hook_with_stdin(&sub, &["hook", "run", "claude"], &payload, &[]);
+    assert!(
+        out.status.success(),
+        "subdirectory hook failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert!(
+        !sub.join(".unwipe").exists(),
+        "subdirectory hook must not create apps/web/.unwipe"
+    );
+    assert!(
+        !root.join("apps/.unwipe").exists(),
+        "subdirectory hook must not create apps/.unwipe"
+    );
+    assert_eq!(list_snapshots(root).unwrap().snapshots.len(), 1);
 }
 
 #[test]
@@ -236,6 +276,40 @@ fn claude_worktree_create_and_remove_contracts() {
     );
     assert!(rm_out.stdout.is_empty());
     assert!(!wt_path.exists());
+    assert!(list_worktrees(root).unwrap().is_empty());
+
+    // 4. WorktreeRemove after worktree dir was already deleted, with NO cwd and NO CLAUDE_PROJECT_DIR.
+    let create_2 = serde_json::to_vec(&json!({
+        "name": "deleted-before-hook",
+        "cwd": root.to_string_lossy()
+    }))
+    .unwrap();
+    let (create_2_out, _) = run_hook_with_stdin(root, &["hook", "worktree-create"], &create_2, &[]);
+    assert!(create_2_out.status.success());
+    let wt2_line = String::from_utf8_lossy(&create_2_out.stdout)
+        .trim()
+        .to_string();
+    let wt2_path = Path::new(&wt2_line);
+    assert!(wt2_path.is_dir());
+    fs::remove_dir_all(wt2_path).expect("simulate external deletion of worktree dir");
+
+    let unrelated_cwd = TempDir::new().expect("unrelated tempdir");
+    let rm_2_payload = serde_json::to_vec(&json!({
+        "worktree_path": wt2_line
+    }))
+    .unwrap();
+    let (rm_2_out, _) = run_hook_with_stdin(
+        unrelated_cwd.path(),
+        &["hook", "worktree-remove"],
+        &rm_2_payload,
+        &[],
+    );
+    assert!(
+        rm_2_out.status.success(),
+        "worktree-remove after folder deletion failed: {}",
+        String::from_utf8_lossy(&rm_2_out.stderr)
+    );
+    assert!(rm_2_out.stdout.is_empty());
     assert!(list_worktrees(root).unwrap().is_empty());
 }
 

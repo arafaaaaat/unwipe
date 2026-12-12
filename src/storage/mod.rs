@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::error::UnwipeError;
+
 pub const UNWIPE_DIR_NAME: &str = ".unwipe";
 pub const BLOBS_DIR_NAME: &str = "blobs";
 pub const SNAPSHOTS_DIR_NAME: &str = "snapshots";
@@ -43,6 +45,32 @@ pub fn stat_cache_path(unwipe: &Path) -> PathBuf {
 
 pub fn lock_path(unwipe: &Path) -> PathBuf {
     unwipe.join(LOCK_FILE_NAME)
+}
+
+/// Verify `.unwipe/config.toml` exists under `canonical_root` before creating directories or locking.
+pub fn require_initialized_unwipe(canonical_root: &Path) -> Result<PathBuf> {
+    let unwipe = unwipe_dir(canonical_root);
+    if !config_path(&unwipe).is_file() {
+        return Err(UnwipeError::NotInitialized {
+            root: canonical_root.to_path_buf(),
+        }
+        .into());
+    }
+    Ok(unwipe)
+}
+
+/// Walk `start` and its ancestors looking for an existing `.unwipe/config.toml`, returning the project root.
+pub fn find_initialized_root(start: &Path) -> Option<PathBuf> {
+    let abs_owned;
+    let base = if start.is_relative() {
+        abs_owned = std::env::current_dir().ok()?.join(start);
+        abs_owned.as_path()
+    } else {
+        start
+    };
+    base.ancestors()
+        .find(|dir| config_path(&unwipe_dir(dir)).is_file())
+        .map(Path::to_path_buf)
 }
 
 /// Create a private directory (0700 on Unix) idempotently.

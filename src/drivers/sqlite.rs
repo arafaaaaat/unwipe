@@ -41,6 +41,38 @@ impl SqliteDiff {
     }
 }
 
+pub(crate) fn diff_table_maps(
+    name: &str,
+    snap_tables: &BTreeMap<String, u64>,
+    live_tables: &BTreeMap<String, u64>,
+) -> SqliteDiff {
+    let mut added_tables = Vec::new();
+    let mut dropped_tables = Vec::new();
+    let mut changed_tables = Vec::new();
+
+    for (table, old_rows) in snap_tables {
+        match live_tables.get(table) {
+            None => dropped_tables.push((table.clone(), *old_rows)),
+            Some(new_rows) if new_rows != old_rows => {
+                changed_tables.push((table.clone(), *old_rows, *new_rows));
+            }
+            Some(_) => {}
+        }
+    }
+    for (table, new_rows) in live_tables {
+        if !snap_tables.contains_key(table) {
+            added_tables.push((table.clone(), *new_rows));
+        }
+    }
+
+    SqliteDiff {
+        name: name.to_string(),
+        added_tables,
+        dropped_tables,
+        changed_tables,
+    }
+}
+
 /// Normalize a configured SQLite path (e.g. `./prisma/dev.db` -> `prisma/dev.db`).
 pub fn normalize_config_sqlite_rel(raw: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
@@ -472,31 +504,7 @@ pub fn diff_sqlite_dbs(
             BTreeMap::new()
         };
 
-        let mut added_tables = Vec::new();
-        let mut dropped_tables = Vec::new();
-        let mut changed_tables = Vec::new();
-
-        for (table, old_rows) in &meta.tables {
-            match live_tables.get(table) {
-                None => dropped_tables.push((table.clone(), *old_rows)),
-                Some(new_rows) if new_rows != old_rows => {
-                    changed_tables.push((table.clone(), *old_rows, *new_rows));
-                }
-                Some(_) => {}
-            }
-        }
-        for (table, new_rows) in &live_tables {
-            if !meta.tables.contains_key(table) {
-                added_tables.push((table.clone(), *new_rows));
-            }
-        }
-
-        diffs.push(SqliteDiff {
-            name: meta.name.clone(),
-            added_tables,
-            dropped_tables,
-            changed_tables,
-        });
+        diffs.push(diff_table_maps(&meta.name, &meta.tables, &live_tables));
     }
 
     Ok(diffs)

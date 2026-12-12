@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use ignore::WalkBuilder;
 
-use crate::config::Config;
+use crate::config::{Config, is_excluded_rel};
 use crate::drivers::postgres::{
     PgDiff, diff_postgres_dbs, prune_postgres_templates, restore_postgres_dbs, snap_postgres_dbs,
     validate_postgres_templates,
@@ -25,7 +25,7 @@ use crate::storage::blobs::BlobStore;
 use crate::storage::cow::reflink_or_copy_atomic;
 use crate::storage::lock::UnwipeLock;
 use crate::storage::stat_cache::{StatCache, StatEntry, metadata_mtime_ns};
-use crate::storage::{snapshots_dir, unwipe_dir};
+use crate::storage::{require_initialized_unwipe, snapshots_dir, unwipe_dir};
 
 #[derive(Debug, Clone)]
 pub struct SnapOutcome {
@@ -79,13 +79,6 @@ enum ObservedKind {
 struct ObservedEntry {
     rel_path: String,
     kind: ObservedKind,
-}
-
-fn is_excluded_rel(rel: &Path, exclude: &[String]) -> bool {
-    rel.components().any(|c| {
-        let s = c.as_os_str().to_string_lossy();
-        s == ".unwipe" || s == ".git" || exclude.iter().any(|ex| ex == s.as_ref())
-    })
 }
 
 pub(crate) fn normalize_rel_path(rel: &Path) -> Result<String> {
@@ -384,7 +377,7 @@ fn cached_hash_if_valid(
 pub fn snap_workspace(root: &Path, message: Option<String>, trigger: &str) -> Result<SnapOutcome> {
     let canonical_root = fs::canonicalize(root)
         .with_context(|| format!("failed to canonicalize {}", root.display()))?;
-    let unwipe = unwipe_dir(&canonical_root);
+    let unwipe = require_initialized_unwipe(&canonical_root)?;
     let _lock = UnwipeLock::acquire(&unwipe)?;
     snap_workspace_locked(&canonical_root, &unwipe, message, trigger)
 }
@@ -572,7 +565,7 @@ pub fn undo_workspace(
     let start = Instant::now();
     let canonical_root = fs::canonicalize(root)
         .with_context(|| format!("failed to canonicalize {}", root.display()))?;
-    let unwipe = unwipe_dir(&canonical_root);
+    let unwipe = require_initialized_unwipe(&canonical_root)?;
     let _lock = UnwipeLock::acquire(&unwipe)?;
 
     let config = Config::load(&unwipe)?;
@@ -626,6 +619,7 @@ pub fn undo_workspace(
 
     let pre_existing_wal_dbs = active_wal_sidecar_dbs(&canonical_root, &config)?;
 
+    // Commit pre-undo safety snapshot (manifest + index.json) BEFORE mutating any database or file.
     let safety_snap = if no_safety_snap {
         None
     } else {
@@ -637,131 +631,149 @@ pub fn undo_workspace(
         )?;
         Some(outcome.manifest)
     };
-
-    let target_set: HashSet<&str> = target_manifest
-        .files
-        .iter()
-        .map(|f| f.path.as_str())
-        .collect();
-    let skipped_set: HashSet<&str> = target_manifest
-        .skipped_large_files
-        .iter()
-        .map(String::as_str)
-        .collect();
-
-    // Remove files created after the target snapshot (preserving excluded and skipped_large_files).
-    let current_rel_paths: Vec<String> = match &safety_snap {
-        Some(m) => m
-            .files
-            .iter()
-            .map(|f| f.path.clone())
-            .chain(m.skipped_large_files.iter().cloned())
-            .collect(),
-        None => collect_workspace_entries(&canonical_root, &config)?
-            .into_keys()
-            .collect(),
+    let safety_snap_id = safety_snap.as_ref().map(|m| m.id.clone());
+    let safety_err = |step: &str, err: anyhow::Error| -> anyhow::Error {
+        match &safety_snap_id {
+            Some(sid) => err.context(format!(
+                "{step} failed (pre-undo safety snapshot '{sid}' is saved; run `unwipe undo {sid}` to recover)"
+            )),
+            None => err.context(format!("{step} failed (no pre-undo safety snapshot)")),
+        }
     };
-    let mut deleted_files = 0usize;
-    for rel_path in &current_rel_paths {
-        if !target_set.contains(rel_path.as_str()) && !skipped_set.contains(rel_path.as_str()) {
-            let safe_path = validate_safe_rel_path(&canonical_root, rel_path)?;
-            if let Ok(meta) = fs::symlink_metadata(&safe_path)
-                && !meta.file_type().is_dir()
-            {
-                fs::remove_file(&safe_path).with_context(|| {
-                    format!("failed to remove added file {}", safe_path.display())
-                })?;
-                prune_empty_ancestors(&canonical_root, safe_path.parent());
-                deleted_files += 1;
-            }
-        }
-    }
 
-    // Build a lookup from safety snapshot so unchanged files can skip redundant copies.
-    let pre_undo_map: BTreeMap<&str, &FileKind> = safety_snap
-        .as_ref()
-        .map(|m| m.files.iter().map(|f| (f.path.as_str(), &f.kind)).collect())
-        .unwrap_or_default();
-
-    let mut new_cache = StatCache::load(&unwipe)?;
-    let mut restored_files = 0usize;
-
-    for (entry, _) in validated_targets {
-        // Re-validate in case a sibling entry restored a symlink or parent directory changed.
-        let dest = validate_safe_rel_path(&canonical_root, &entry.path)?;
-
-        let unchanged = pre_undo_map
-            .get(entry.path.as_str())
-            .is_some_and(|cur_kind| *cur_kind == &entry.kind);
-        if unchanged && fs::symlink_metadata(&dest).is_ok() {
-            continue;
-        }
-
-        if let Ok(meta) = fs::symlink_metadata(&dest)
-            && meta.file_type().is_dir()
-        {
-            fs::remove_dir_all(&dest)
-                .with_context(|| format!("failed to replace directory {}", dest.display()))?;
-        }
-
-        match &entry.kind {
-            FileKind::File { blake3, size, mode } => {
-                if let Ok(meta) = fs::symlink_metadata(&dest)
-                    && meta.file_type().is_symlink()
-                {
-                    fs::remove_file(&dest)?;
-                }
-                let blob = blobs.blob_path(blake3)?;
-                reflink_or_copy_atomic(&blob, &dest, Some(*mode & 0o777))?;
-                if let Ok(meta) = fs::symlink_metadata(&dest)
-                    && let Ok(mtime_ns) = metadata_mtime_ns(&meta)
-                {
-                    new_cache.entries.insert(
-                        entry.path.clone(),
-                        StatEntry {
-                            size: *size,
-                            mtime_ns,
-                            blake3: blake3.clone(),
-                        },
-                    );
-                }
-                restored_files += 1;
-            }
-            FileKind::Symlink { target } => {
-                if let Ok(meta) = fs::symlink_metadata(&dest)
-                    && !meta.file_type().is_dir()
-                {
-                    fs::remove_file(&dest)?;
-                }
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("failed to create parent directory {}", parent.display())
-                    })?;
-                }
-                create_symlink(target, &dest)?;
-                new_cache.entries.remove(&entry.path);
-                restored_files += 1;
-            }
-        }
-    }
-
-    // Drop deleted entries from stat cache.
-    for rel_path in &current_rel_paths {
-        if !target_set.contains(rel_path.as_str()) {
-            new_cache.entries.remove(rel_path);
-        }
-    }
-
-    let mut restored_db_summaries = restore_sqlite_dbs(
+    // Restore PostgreSQL first, then SQLite, then workspace files so external DB failures never leave files half-reverted.
+    let mut restored_db_summaries =
+        restore_postgres_dbs(&canonical_root, &config, &target_manifest.databases)
+            .map_err(|e| safety_err("PostgreSQL restore", e))?;
+    let sqlite_summaries = restore_sqlite_dbs(
         &canonical_root,
         &unwipe,
         &target_id,
         &config,
         &target_manifest.databases,
         &pre_existing_wal_dbs,
-    )?;
-    let pg_summaries = restore_postgres_dbs(&canonical_root, &config, &target_manifest.databases)?;
-    restored_db_summaries.extend(pg_summaries);
+    )
+    .map_err(|e| safety_err("SQLite restore", e))?;
+    restored_db_summaries.extend(sqlite_summaries);
+
+    let (restored_files, deleted_files, new_cache) = (|| -> Result<(usize, usize, StatCache)> {
+        let target_set: HashSet<&str> = target_manifest
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        let skipped_set: HashSet<&str> = target_manifest
+            .skipped_large_files
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        // Remove files created after the target snapshot (preserving excluded and skipped_large_files).
+        let current_rel_paths: Vec<String> = match &safety_snap {
+            Some(m) => m
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .chain(m.skipped_large_files.iter().cloned())
+                .collect(),
+            None => collect_workspace_entries(&canonical_root, &config)?
+                .into_keys()
+                .collect(),
+        };
+        let mut deleted_files = 0usize;
+        for rel_path in &current_rel_paths {
+            if !target_set.contains(rel_path.as_str()) && !skipped_set.contains(rel_path.as_str()) {
+                let safe_path = validate_safe_rel_path(&canonical_root, rel_path)?;
+                if let Ok(meta) = fs::symlink_metadata(&safe_path)
+                    && !meta.file_type().is_dir()
+                {
+                    fs::remove_file(&safe_path).with_context(|| {
+                        format!("failed to remove added file {}", safe_path.display())
+                    })?;
+                    prune_empty_ancestors(&canonical_root, safe_path.parent());
+                    deleted_files += 1;
+                }
+            }
+        }
+
+        // Build a lookup from safety snapshot so unchanged files can skip redundant copies.
+        let pre_undo_map: BTreeMap<&str, &FileKind> = safety_snap
+            .as_ref()
+            .map(|m| m.files.iter().map(|f| (f.path.as_str(), &f.kind)).collect())
+            .unwrap_or_default();
+
+        let mut new_cache = StatCache::load(&unwipe)?;
+        let mut restored_files = 0usize;
+
+        for (entry, _) in validated_targets {
+            // Re-validate in case a sibling entry restored a symlink or parent directory changed.
+            let dest = validate_safe_rel_path(&canonical_root, &entry.path)?;
+
+            let unchanged = pre_undo_map
+                .get(entry.path.as_str())
+                .is_some_and(|cur_kind| *cur_kind == &entry.kind);
+            if unchanged && fs::symlink_metadata(&dest).is_ok() {
+                continue;
+            }
+
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && meta.file_type().is_dir()
+            {
+                fs::remove_dir_all(&dest)
+                    .with_context(|| format!("failed to replace directory {}", dest.display()))?;
+            }
+
+            match &entry.kind {
+                FileKind::File { blake3, size, mode } => {
+                    if let Ok(meta) = fs::symlink_metadata(&dest)
+                        && meta.file_type().is_symlink()
+                    {
+                        fs::remove_file(&dest)?;
+                    }
+                    let blob = blobs.blob_path(blake3)?;
+                    reflink_or_copy_atomic(&blob, &dest, Some(*mode & 0o777))?;
+                    if let Ok(meta) = fs::symlink_metadata(&dest)
+                        && let Ok(mtime_ns) = metadata_mtime_ns(&meta)
+                    {
+                        new_cache.entries.insert(
+                            entry.path.clone(),
+                            StatEntry {
+                                size: *size,
+                                mtime_ns,
+                                blake3: blake3.clone(),
+                            },
+                        );
+                    }
+                    restored_files += 1;
+                }
+                FileKind::Symlink { target } => {
+                    if let Ok(meta) = fs::symlink_metadata(&dest)
+                        && !meta.file_type().is_dir()
+                    {
+                        fs::remove_file(&dest)?;
+                    }
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent).with_context(|| {
+                            format!("failed to create parent directory {}", parent.display())
+                        })?;
+                    }
+                    create_symlink(target, &dest)?;
+                    new_cache.entries.remove(&entry.path);
+                    restored_files += 1;
+                }
+            }
+        }
+
+        // Drop deleted entries from stat cache.
+        for rel_path in &current_rel_paths {
+            if !target_set.contains(rel_path.as_str()) {
+                new_cache.entries.remove(rel_path);
+            }
+        }
+
+        Ok((restored_files, deleted_files, new_cache))
+    })()
+    .map_err(|e| safety_err("workspace file restore", e))?;
 
     let mut updated_index = Index::load(&unwipe)?;
     updated_index.head = Some(target_id.clone());
@@ -770,7 +782,7 @@ pub fn undo_workspace(
 
     Ok(UndoOutcome {
         target_id,
-        safety_snap_id: safety_snap.map(|m| m.id),
+        safety_snap_id,
         restored_files,
         deleted_files,
         restored_db_summaries,
@@ -813,7 +825,7 @@ pub fn diff_workspace(root: &Path, snap_id: Option<&str>) -> Result<FileDiff> {
     let target_id = index.resolve_snapshot_id(snap_id)?;
     let manifest = Manifest::load(&unwipe, &target_id)?;
     let stat_cache = StatCache::load(&unwipe)?;
-    let blobs = BlobStore::open(&unwipe)?;
+    let blobs = BlobStore::open_readonly(&unwipe);
 
     let max_bytes = config.files.max_file_size_mb.saturating_mul(1024 * 1024);
     let observed = collect_workspace_entries(&canonical_root, &config)?;
@@ -907,7 +919,7 @@ pub fn diff_workspace(root: &Path, snap_id: Option<&str>) -> Result<FileDiff> {
 pub fn prune_snapshots(root: &Path, keep: usize) -> Result<PruneOutcome> {
     let canonical_root = fs::canonicalize(root)
         .with_context(|| format!("failed to canonicalize {}", root.display()))?;
-    let unwipe = unwipe_dir(&canonical_root);
+    let unwipe = require_initialized_unwipe(&canonical_root)?;
     let _lock = UnwipeLock::acquire(&unwipe)?;
 
     let cfg = Config::load(&unwipe)?;

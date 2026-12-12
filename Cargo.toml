@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/arafaaaaat/unwipe"
 keywords = ["cli", "undo", "snapshot", "git-worktree", "rollback"]
 categories = ["command-line-utilities", "database", "development-tools"]
-exclude = ["PLAN.md", "AGENTS.md", "RULES.md", "CLAUDE.md", ".unwipe/", "benches/", ".github/", ".claude/", ".gemini/", ".codex/"]
+exclude = ["PLAN.md", "AGENTS.md", "RULES.md", "CLAUDE.md", ".idea/", ".unwipe/", "benches/", ".github/", ".claude/", ".gemini/", ".codex/"]
 
 [dependencies]
 anyhow = "1"
@@ -23,7 +23,7 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "time"] }
+tokio = { version = "1", features = ["rt", "time"] }
 tokio-postgres = "0.7"
 toml = "0.8"
 url = "2"

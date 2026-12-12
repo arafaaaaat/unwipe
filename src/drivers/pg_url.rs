@@ -38,18 +38,29 @@ impl PgTarget {
         redact_url(&self.url)
     }
 
-    pub fn host_summary(&self) -> String {
-        if let Some(h) = self.url.host_str()
-            && !h.is_empty()
-        {
-            return h.to_string();
-        }
+    /// Canonical `(host, port, database)` key used to deduplicate shared-DB monorepo `.env*` entries.
+    pub fn dedup_key(&self) -> (String, u16, String) {
+        let mut query_host = None;
+        let mut query_port = None;
         for (k, v) in self.url.query_pairs() {
-            if k.eq_ignore_ascii_case("host") {
-                return v.into_owned();
+            if k.eq_ignore_ascii_case("host") && !v.is_empty() {
+                query_host = Some(v.into_owned());
+            } else if k.eq_ignore_ascii_case("port")
+                && let Ok(p) = v.parse::<u16>()
+            {
+                query_port = Some(p);
             }
         }
-        "localhost-socket".to_string()
+        let host = query_host
+            .or_else(|| {
+                self.url
+                    .host_str()
+                    .filter(|h| !h.is_empty())
+                    .map(str::to_ascii_lowercase)
+            })
+            .unwrap_or_else(|| "localhost".to_string());
+        let port = query_port.or_else(|| self.url.port()).unwrap_or(5432);
+        (host, port, self.database.clone())
     }
 
     /// Build a connection string for `tokio-postgres`, stripping ORM-only query params
@@ -434,5 +445,20 @@ mod tests {
         );
         assert!(validate_and_quote_generated_db("unwipe_20261212_a3f9").is_ok());
         assert!(validate_and_quote_generated_db("bad; DROP DATABASE x").is_err());
+    }
+
+    #[test]
+    fn builds_canonical_dedup_keys_for_shared_monorepo_targets() {
+        let a = parse_and_validate_pg_url(
+            "postgres://postgres:pw@LOCALHOST:5432/app?schema=public",
+            false,
+        )
+        .unwrap();
+        let b =
+            parse_and_validate_pg_url("postgresql://other:pw@localhost/app?pgbouncer=true", false)
+                .unwrap();
+        let c = parse_and_validate_pg_url("postgres://localhost:5433/app", false).unwrap();
+        assert_eq!(a.dedup_key(), b.dedup_key());
+        assert_ne!(a.dedup_key(), c.dedup_key());
     }
 }

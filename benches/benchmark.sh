@@ -102,12 +102,18 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     -e POSTGRES_DB=unwipe_bench \
     postgres:17 >/dev/null
 
+  PG_READY=0
   for _ in $(seq 1 60); do
     if docker exec "$PG_CONTAINER" psql -h 127.0.0.1 -p 5432 -U postgres -d unwipe_bench -tAc "SELECT 1" >/dev/null 2>&1; then
+      PG_READY=1
       break
     fi
     sleep 0.25
   done
+  if [ "$PG_READY" -ne 1 ]; then
+    echo "error: PostgreSQL container '$PG_CONTAINER' did not become ready within 15s" >&2
+    exit 1
+  fi
 
   docker exec -i "$PG_CONTAINER" psql -U postgres -d unwipe_bench -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
 CREATE TABLE bench_users (

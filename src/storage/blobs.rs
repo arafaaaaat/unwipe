@@ -19,8 +19,11 @@ impl BlobStore {
         Ok(Self { dir })
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    /// Open the blob store without creating directories or modifying permissions (for read-only commands like `diff`).
+    pub fn open_readonly(unwipe_dir: &Path) -> Self {
+        Self {
+            dir: blobs_dir(unwipe_dir),
+        }
     }
 
     pub fn blob_path(&self, hash: &str) -> Result<PathBuf> {

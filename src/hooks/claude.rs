@@ -8,6 +8,7 @@ use crate::hooks::{
     load_json_object, read_stdin_json_bounded, resolve_project_dir_with, save_json_atomic,
     upsert_hook_event,
 };
+use crate::storage::{config_path, find_initialized_root, unwipe_dir};
 use crate::worktree::{create_worktree, remove_worktree};
 
 pub fn install(root: &Path, abs_exe: &str, shared: bool, strict: bool) -> Result<PathBuf> {
@@ -80,7 +81,11 @@ pub fn handle_worktree_create() -> Result<()> {
         .context("WorktreeCreate payload missing non-empty 'name'")?;
 
     let cwd = resolve_project_dir_with(&payload, &["CLAUDE_PROJECT_DIR"], false)?;
-    let repo_root = resolve_main_repo_root(&cwd);
+    let repo_root = if config_path(&unwipe_dir(&cwd)).is_file() {
+        cwd
+    } else {
+        resolve_main_repo_root(&cwd)
+    };
 
     let record = create_worktree(&repo_root, name, None)?;
     println!("{}", record.path);
@@ -100,15 +105,19 @@ pub fn handle_worktree_remove() -> Result<()> {
         .filter(|s| !s.is_empty())
         .context("WorktreeRemove payload missing 'worktree_path'")?;
 
-    let cwd = resolve_project_dir_with(&payload, &["CLAUDE_PROJECT_DIR"], false)?;
-    let hint = if cwd.join(".unwipe").is_dir() {
-        cwd
+    let hint = if let Some(root) = find_initialized_root(Path::new(target)) {
+        root
     } else {
-        let wt = Path::new(target);
-        if wt.is_dir() {
-            resolve_main_repo_root(wt)
+        let cwd = resolve_project_dir_with(&payload, &["CLAUDE_PROJECT_DIR"], false)?;
+        if config_path(&unwipe_dir(&cwd)).is_file() {
+            cwd
         } else {
-            resolve_main_repo_root(&cwd)
+            let wt = Path::new(target);
+            if wt.is_dir() {
+                resolve_main_repo_root(wt)
+            } else {
+                resolve_main_repo_root(&cwd)
+            }
         }
     };
 

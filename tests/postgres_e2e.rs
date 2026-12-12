@@ -1,4 +1,6 @@
 use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -15,6 +17,28 @@ use unwipe::drivers::pg_url::{
 use unwipe::drivers::postgres::terminate_and_wait;
 use unwipe::manifest::Manifest;
 use unwipe::storage::unwipe_dir;
+use unwipe::worktree::{create_worktree, remove_worktree};
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("git invocation");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
 
 async fn pg_connect(conn_str: &str) -> tokio_postgres::Client {
     let (client, connection) = tokio_postgres::connect(conn_str, NoTls)
@@ -37,7 +61,10 @@ fn postgres_e2e_template_snap_drop_table_drop_db_undo_and_prune() {
         return;
     }
 
-    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     let test_db = sanitize_pg_db_name(&format!("unwipe_e2e_{}", std::process::id()));
     let test_db_quoted = validate_and_quote_generated_db(&test_db).expect("quote test db");
     let maint_url = rewrite_url_database(&base_url, "postgres").expect("maint url");
@@ -242,6 +269,108 @@ fn postgres_e2e_template_snap_drop_table_drop_db_undo_and_prune() {
             .unwrap()
             .is_some();
         assert!(kept_exists, "kept template {kept_tmpl} must survive prune");
+    });
+
+    // Shared-DB monorepo worktree isolation + deduplication + teardown test.
+    let wt_repo = TempDir::new().expect("wt_repo tempdir");
+    let wt_root = wt_repo.path();
+    run_git(wt_root, &["init", "-b", "main"]);
+    fs::write(wt_root.join("README.md"), "# pg wt\n").expect("write readme");
+    run_git(wt_root, &["add", "README.md"]);
+    run_git(wt_root, &["commit", "-m", "init"]);
+
+    fs::write(
+        wt_root.join(".env"),
+        format!("DATABASE_URL=\"{target_url}\"\n"),
+    )
+    .expect("write root .env");
+    fs::create_dir_all(wt_root.join("apps/web")).expect("mkdir apps/web");
+    let direct_url = if target_url.contains('?') {
+        format!("{target_url}&schema=public")
+    } else {
+        format!("{target_url}?schema=public")
+    };
+    fs::write(
+        wt_root.join("apps/web/.env.local"),
+        format!("DIRECT_URL='{direct_url}'\n"),
+    )
+    .expect("write web .env.local");
+
+    let wt_init = init_project(wt_root).expect("init wt_repo");
+    assert_eq!(wt_init.databases_detected, 2);
+
+    // snap_postgres_dbs deduplicates identical (host, port, database) targets.
+    let shared_snap = snap_workspace(wt_root, Some("shared-dedup".into()), "manual")
+        .expect("snap shared-db monorepo");
+    assert_eq!(
+        shared_snap.manifest.databases.len(),
+        1,
+        "shared PG DB across two .env* files must snapshot once"
+    );
+
+    let wt_rec = create_worktree(wt_root, "pg-wt-1", None).expect("create pg worktree");
+    assert_eq!(
+        wt_rec.pg_clones.len(),
+        1,
+        "shared PG DB across two .env* files must branch once"
+    );
+    let wt_cloned_db = wt_rec.pg_clones[0].db_name.clone();
+    let wt_dir = Path::new(&wt_rec.path);
+    let root_env_raw = fs::read_to_string(wt_dir.join(".env")).expect("read wt .env");
+    let web_env_raw =
+        fs::read_to_string(wt_dir.join("apps/web/.env.local")).expect("read wt web .env.local");
+    let extract_val = |raw: &str, key: &str| -> String {
+        raw.lines()
+            .find_map(|line| {
+                let (k, v) = line.trim().split_once('=')?;
+                (k.trim() == key).then(|| v.trim().trim_matches(['"', '\'']).to_string())
+            })
+            .unwrap_or_else(|| panic!("missing {key} in:\n{raw}"))
+    };
+    let wt_root_url = extract_val(&root_env_raw, "DATABASE_URL");
+    let wt_web_url = extract_val(&web_env_raw, "DIRECT_URL");
+    assert!(wt_web_url.contains("schema=public"));
+    let wt_root_target = parse_and_validate_pg_url(&wt_root_url, false).expect("parse wt root url");
+    let wt_web_target = parse_and_validate_pg_url(&wt_web_url, false).expect("parse wt web url");
+    assert_eq!(wt_root_target.database, wt_cloned_db);
+    assert_eq!(wt_web_target.database, wt_cloned_db);
+
+    let wt_conn_str = wt_web_target
+        .to_tokio_postgres_conn_str(None)
+        .expect("wt conn str");
+    rt.block_on(async {
+        let wt_db = pg_connect(&wt_conn_str).await;
+        wt_db
+            .batch_execute("DROP TABLE users;")
+            .await
+            .expect("drop users in worktree DB");
+
+        let main_db = pg_connect(&target_conn_str).await;
+        let main_count: i64 = main_db
+            .query_one("SELECT COUNT(*) FROM users", &[])
+            .await
+            .expect("count main users")
+            .get(0);
+        assert_eq!(main_count, 5000, "main DB must stay isolated from worktree");
+    });
+
+    remove_worktree(wt_root, "pg-wt-1").expect("remove pg worktree");
+    prune_snapshots(wt_root, 0).expect("prune shared_snap templates");
+
+    rt.block_on(async {
+        let maint = pg_connect(&maint_conn_str).await;
+        let cloned_exists = maint
+            .query_opt(
+                "SELECT 1 FROM pg_database WHERE datname = $1",
+                &[&wt_cloned_db],
+            )
+            .await
+            .unwrap()
+            .is_some();
+        assert!(
+            !cloned_exists,
+            "worktree DB {wt_cloned_db} must be dropped on remove_worktree"
+        );
 
         // Cleanup test databases created by E2E run.
         let _ = terminate_and_wait(&maint, &kept_tmpl, Duration::from_millis(2000)).await;

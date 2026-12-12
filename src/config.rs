@@ -199,10 +199,10 @@ struct DetectedResources {
     databases: Vec<DatabaseConfig>,
 }
 
-fn is_excluded_rel(rel: &Path, exclude: &[&str]) -> bool {
+pub(crate) fn is_excluded_rel<S: AsRef<str>>(rel: &Path, exclude: &[S]) -> bool {
     rel.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
-        exclude.iter().any(|ex| *ex == s.as_ref())
+        s == ".unwipe" || s == ".git" || exclude.iter().any(|ex| ex.as_ref() == s.as_ref())
     })
 }
 

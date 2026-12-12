@@ -14,7 +14,7 @@ use crate::drivers::pg_url::{
     PgTarget, parse_and_validate_pg_url, parse_pg_major_version_num, quote_pg_ident,
     quote_pg_qualified, sanitize_pg_db_name, validate_and_quote_generated_db,
 };
-use crate::drivers::sqlite::SqliteDiff;
+use crate::drivers::sqlite::{SqliteDiff, diff_table_maps};
 use crate::manifest::{DatabaseSnapshotMeta, Manifest};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -340,10 +340,14 @@ pub fn snap_postgres_dbs(
     }
 
     let mut targets = Vec::with_capacity(pg_configs.len());
+    let mut seen_targets = HashSet::new();
     for (name, url_envs, env_file, mode, allow_remote) in pg_configs {
         let target =
             resolve_pg_target(canonical_root, name, url_envs, env_file, mode, allow_remote)?;
         validate_target_db_name(&target.database)?;
+        if !seen_targets.insert(target.dedup_key()) {
+            continue;
+        }
         targets.push((name.clone(), target));
     }
 
@@ -459,6 +463,7 @@ pub fn restore_postgres_dbs(
     manifest_dbs: &[DatabaseSnapshotMeta],
 ) -> Result<Vec<String>> {
     let mut tasks = Vec::new();
+    let mut seen_targets = HashSet::new();
     for meta in manifest_dbs {
         if meta.kind != "postgres" {
             continue;
@@ -474,6 +479,9 @@ pub fn restore_postgres_dbs(
             );
         };
         validate_and_quote_generated_db(template_db)?;
+        if !seen_targets.insert(target.dedup_key()) {
+            continue;
+        }
         tasks.push((target, template_db.clone(), meta.summary.clone()));
     }
 
@@ -520,6 +528,7 @@ pub fn diff_postgres_dbs(
     manifest_dbs: &[DatabaseSnapshotMeta],
 ) -> Result<Vec<PgDiff>> {
     let mut tasks = Vec::new();
+    let mut seen_targets = HashSet::new();
     for meta in manifest_dbs {
         if meta.kind != "postgres" {
             continue;
@@ -527,6 +536,9 @@ pub fn diff_postgres_dbs(
         let Some(target) = find_pg_target_in_config(canonical_root, config, &meta.name)? else {
             continue;
         };
+        if !seen_targets.insert(target.dedup_key()) {
+            continue;
+        }
         tasks.push((meta.name.clone(), target, meta.tables.clone()));
     }
 
@@ -546,31 +558,7 @@ pub fn diff_postgres_dbs(
                 BTreeMap::new()
             };
 
-            let mut added_tables = Vec::new();
-            let mut dropped_tables = Vec::new();
-            let mut changed_tables = Vec::new();
-
-            for (table, old_rows) in &snap_tables {
-                match live_tables.get(table) {
-                    None => dropped_tables.push((table.clone(), *old_rows)),
-                    Some(new_rows) if new_rows != old_rows => {
-                        changed_tables.push((table.clone(), *old_rows, *new_rows));
-                    }
-                    Some(_) => {}
-                }
-            }
-            for (table, new_rows) in &live_tables {
-                if !snap_tables.contains_key(table) {
-                    added_tables.push((table.clone(), *new_rows));
-                }
-            }
-
-            diffs.push(PgDiff {
-                name,
-                added_tables,
-                dropped_tables,
-                changed_tables,
-            });
+            diffs.push(diff_table_maps(&name, &snap_tables, &live_tables));
         }
         Ok(diffs)
     })
