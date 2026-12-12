@@ -172,6 +172,75 @@ fn summarize_tables(name: &str, tables: &BTreeMap<String, u64>) -> String {
     )
 }
 
+fn backup_conn_to_file(
+    src_conn: &Connection,
+    src_path: &Path,
+    dest_path: &Path,
+    unix_mode: u32,
+) -> Result<()> {
+    let parent = dest_path.parent().with_context(|| {
+        format!(
+            "SQLite backup destination has no parent: {}",
+            dest_path.display()
+        )
+    })?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    let seq = SQLITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".unwipe_tmp_{}_{}", std::process::id(), seq));
+
+    let backup_res = (|| -> Result<()> {
+        let mut dst_conn = Connection::open(&tmp_path)
+            .with_context(|| format!("failed to create SQLite backup {}", tmp_path.display()))?;
+        let backup = Backup::new(src_conn, &mut dst_conn).with_context(|| {
+            format!(
+                "failed to initialize SQLite backup for {}",
+                src_path.display()
+            )
+        })?;
+        backup
+            .run_to_completion(BACKUP_PAGES_PER_STEP, BACKUP_STEP_PAUSE, None)
+            .with_context(|| format!("SQLite backup failed for {}", src_path.display()))?;
+        drop(backup);
+        dst_conn.close().map_err(|(_, e)| e).with_context(|| {
+            format!(
+                "failed to close SQLite backup connection {}",
+                tmp_path.display()
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(unix_mode & 0o777))
+                .with_context(|| format!("failed to set permissions on {}", tmp_path.display()))?;
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+
+        fs::rename(&tmp_path, dest_path).with_context(|| {
+            format!(
+                "failed to atomically rename {} to {}",
+                tmp_path.display(),
+                dest_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = backup_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Clone a live SQLite database into `dest_path` using WAL-safe `rusqlite::backup::Backup`.
+pub fn clone_sqlite_db(src_path: &Path, dest_path: &Path) -> Result<()> {
+    let src_conn = open_sqlite_source(src_path)?;
+    backup_conn_to_file(&src_conn, src_path, dest_path, 0o644)
+}
+
 /// Snapshot all configured SQLite databases into `.unwipe/snapshots/<snap_id>/sqlite/<name>.db`.
 pub fn snap_sqlite_dbs(
     canonical_root: &Path,
@@ -217,52 +286,7 @@ pub fn snap_sqlite_dbs(
 
         let artifact_rel = format!("sqlite/{name}.db");
         let dest_path = sqlite_dir.join(format!("{name}.db"));
-        let seq = SQLITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = sqlite_dir.join(format!(".unwipe_tmp_{}_{}", std::process::id(), seq));
-
-        let backup_res = (|| -> Result<()> {
-            let mut dst_conn = Connection::open(&tmp_path).with_context(|| {
-                format!("failed to create SQLite backup {}", tmp_path.display())
-            })?;
-            let backup = Backup::new(&src_conn, &mut dst_conn).with_context(|| {
-                format!(
-                    "failed to initialize SQLite backup for {}",
-                    src_path.display()
-                )
-            })?;
-            backup
-                .run_to_completion(BACKUP_PAGES_PER_STEP, BACKUP_STEP_PAUSE, None)
-                .with_context(|| format!("SQLite backup failed for {}", src_path.display()))?;
-            drop(backup);
-            dst_conn.close().map_err(|(_, e)| e).with_context(|| {
-                format!(
-                    "failed to close SQLite backup connection {}",
-                    tmp_path.display()
-                )
-            })?;
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).with_context(
-                    || format!("failed to set 0600 permissions on {}", tmp_path.display()),
-                )?;
-            }
-
-            fs::rename(&tmp_path, &dest_path).with_context(|| {
-                format!(
-                    "failed to atomically rename {} to {}",
-                    tmp_path.display(),
-                    dest_path.display()
-                )
-            })?;
-            Ok(())
-        })();
-
-        if let Err(err) = backup_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+        backup_conn_to_file(&src_conn, &src_path, &dest_path, 0o600)?;
 
         let summary = summarize_tables(name, &tables);
         metas.push(DatabaseSnapshotMeta {

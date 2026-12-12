@@ -20,6 +20,7 @@ use crate::drivers::files::{
     diff_workspace, list_snapshots, prune_snapshots, snap_workspace, undo_workspace,
 };
 use crate::error::UnwipeError;
+use crate::worktree::{create_worktree, list_worktrees, remove_worktree};
 
 pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
     match cli.command {
@@ -169,11 +170,36 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
             );
         }
         Command::Branch(args) => match args.command {
-            BranchCommand::Create { .. } | BranchCommand::Remove { .. } | BranchCommand::List => {
-                return Err(UnwipeError::NotImplemented {
-                    feature: "git worktree DB branching",
+            BranchCommand::Create { name, path } => {
+                let rec = create_worktree(root, &name, path.as_deref())?;
+                let dbs = if rec.databases.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", rec.databases.join(", "))
+                };
+                println!(
+                    "Created worktree '{}' (branch {}) at {}{}",
+                    rec.name, rec.branch, rec.path, dbs
+                );
+            }
+            BranchCommand::Remove { name } => {
+                let rec = remove_worktree(root, &name)?;
+                println!("Removed worktree '{}' at {}", rec.name, rec.path);
+            }
+            BranchCommand::List => {
+                let wts = list_worktrees(root)?;
+                if wts.is_empty() {
+                    println!("No active worktrees.");
+                    return Ok(());
                 }
-                .into());
+                for rec in wts {
+                    let dbs = if rec.databases.is_empty() {
+                        "no databases".to_string()
+                    } else {
+                        rec.databases.join(", ")
+                    };
+                    println!("{}  {}  {}  [{}]", rec.slug, rec.branch, rec.path, dbs);
+                }
             }
         },
         Command::Hook(args) => match args.command {

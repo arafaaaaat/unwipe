@@ -76,13 +76,22 @@ pub struct SnapshotSummary {
     pub db_summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PgBranchClone {
+    pub config_name: String,
+    pub db_name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeRecord {
     pub name: String,
     pub slug: String,
     pub path: String,
     pub branch: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub databases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pg_clones: Vec<PgBranchClone>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

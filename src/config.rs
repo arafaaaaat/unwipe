@@ -206,7 +206,7 @@ fn is_excluded_rel(rel: &Path, exclude: &[&str]) -> bool {
     })
 }
 
-fn is_env_filename(name: &str) -> bool {
+pub(crate) fn is_env_filename(name: &str) -> bool {
     name == ".env" || (name.starts_with(".env.") && !name.ends_with(".example"))
 }
 

@@ -88,7 +88,7 @@ fn is_excluded_rel(rel: &Path, exclude: &[String]) -> bool {
     })
 }
 
-fn normalize_rel_path(rel: &Path) -> Result<String> {
+pub(crate) fn normalize_rel_path(rel: &Path) -> Result<String> {
     let mut parts = Vec::new();
     for comp in rel.components() {
         match comp {
