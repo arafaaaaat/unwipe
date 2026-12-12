@@ -32,6 +32,9 @@ pub enum UnwipeError {
     #[error("git command failed ({cmd}): {stderr}")]
     GitCommandFailed { cmd: String, stderr: String },
 
+    #[error("{reason}")]
+    HookBlocked { code: u8, reason: String },
+
     #[error("{feature} is not implemented in this phase")]
     NotImplemented { feature: &'static str },
 }

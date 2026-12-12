@@ -19,7 +19,8 @@ use crate::config::init_project;
 use crate::drivers::files::{
     diff_workspace, list_snapshots, prune_snapshots, snap_workspace, undo_workspace,
 };
-use crate::error::UnwipeError;
+use crate::hooks::claude::{handle_worktree_create, handle_worktree_remove};
+use crate::hooks::{install_hooks, run_pre_tool_hook};
 use crate::worktree::{create_worktree, list_worktrees, remove_worktree};
 
 pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
@@ -203,14 +204,27 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
             }
         },
         Command::Hook(args) => match args.command {
-            HookCommand::Install { .. }
-            | HookCommand::Run { .. }
-            | HookCommand::WorktreeCreate
-            | HookCommand::WorktreeRemove => {
-                return Err(UnwipeError::NotImplemented {
-                    feature: "agent harness hooks",
+            HookCommand::Install {
+                target,
+                shared,
+                strict,
+            } => {
+                let report = install_hooks(root, target, shared, strict)?;
+                for path in &report.files {
+                    println!("Installed hook config at {}", path.display());
                 }
-                .into());
+                for note in &report.notes {
+                    println!("note: {note}");
+                }
+            }
+            HookCommand::Run { harness, strict } => {
+                run_pre_tool_hook(harness, strict)?;
+            }
+            HookCommand::WorktreeCreate => {
+                handle_worktree_create()?;
+            }
+            HookCommand::WorktreeRemove => {
+                handle_worktree_remove()?;
             }
         },
     }
