@@ -232,7 +232,7 @@ fn sanitize_db_label(raw: &str) -> String {
     }
 }
 
-fn extract_env_value(raw: &str) -> &str {
+pub(crate) fn extract_env_value(raw: &str) -> &str {
     let s = raw.trim_start();
     if let Some(rest) = s.strip_prefix('"') {
         return rest.split('"').next().unwrap_or(rest);
@@ -243,8 +243,8 @@ fn extract_env_value(raw: &str) -> &str {
     s.split_whitespace().next().unwrap_or("")
 }
 
-fn parse_pg_env_keys(content: &str) -> Vec<String> {
-    let mut keys = Vec::new();
+pub(crate) fn find_env_var_in_content(content: &str, target_key: &str) -> Option<String> {
+    let mut found = None;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -258,11 +258,21 @@ fn parse_pg_env_keys(content: &str) -> Vec<String> {
         let Some((key, val)) = without_export.split_once('=') else {
             continue;
         };
-        let key = key.trim();
-        let val = extract_env_value(val);
-        if (key == "DATABASE_URL" || key == "DIRECT_URL")
+        if key.trim() == target_key {
+            let v = extract_env_value(val);
+            if !v.is_empty() {
+                found = Some(v.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn parse_pg_env_keys(content: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for key in ["DATABASE_URL", "DIRECT_URL"] {
+        if let Some(val) = find_env_var_in_content(content, key)
             && (val.starts_with("postgres://") || val.starts_with("postgresql://"))
-            && !keys.iter().any(|k| k == key)
         {
             keys.push(key.to_string());
         }

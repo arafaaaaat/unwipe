@@ -8,6 +8,10 @@ use chrono::Utc;
 use ignore::WalkBuilder;
 
 use crate::config::Config;
+use crate::drivers::postgres::{
+    PgDiff, diff_postgres_dbs, prune_postgres_templates, restore_postgres_dbs, snap_postgres_dbs,
+    validate_postgres_templates,
+};
 use crate::drivers::sqlite::{
     SqliteDiff, active_wal_sidecar_dbs, diff_sqlite_dbs, excluded_sqlite_rel_paths,
     restore_sqlite_dbs, snap_sqlite_dbs, validate_sqlite_backups,
@@ -47,6 +51,7 @@ pub struct FileDiff {
     pub modified: Vec<String>,
     pub deleted: Vec<String>,
     pub sqlite_diffs: Vec<SqliteDiff>,
+    pub pg_diffs: Vec<PgDiff>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,6 +59,7 @@ pub struct PruneOutcome {
     pub removed_snapshots: Vec<String>,
     pub kept_snapshots: usize,
     pub removed_blobs: usize,
+    pub removed_pg_templates: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -464,16 +470,26 @@ fn snap_workspace_locked(
     };
     let git = head_info(canonical_root);
 
-    let db_metas =
-        match snap_sqlite_dbs(canonical_root, unwipe, &id, &config, trigger == "pre-undo") {
-            Ok(metas) => metas,
-            Err(err) => {
-                if let Ok(dir) = snapshot_dir(unwipe, &id) {
-                    let _ = fs::remove_dir_all(dir);
-                }
-                return Err(err);
+    let skip_missing = trigger == "pre-undo";
+    let mut db_metas = match snap_sqlite_dbs(canonical_root, unwipe, &id, &config, skip_missing) {
+        Ok(metas) => metas,
+        Err(err) => {
+            if let Ok(dir) = snapshot_dir(unwipe, &id) {
+                let _ = fs::remove_dir_all(dir);
             }
-        };
+            return Err(err);
+        }
+    };
+    let pg_metas = match snap_postgres_dbs(canonical_root, &id, &config, skip_missing) {
+        Ok(metas) => metas,
+        Err(err) => {
+            if let Ok(dir) = snapshot_dir(unwipe, &id) {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(err);
+        }
+    };
+    db_metas.extend(pg_metas);
     let db_summary = db_metas
         .iter()
         .map(|d| d.summary.as_str())
@@ -493,6 +509,12 @@ fn snap_workspace_locked(
     };
 
     if let Err(err) = manifest.save(unwipe) {
+        let _ = prune_postgres_templates(
+            canonical_root,
+            &config,
+            std::slice::from_ref(&manifest),
+            &HashSet::new(),
+        );
         if let Ok(dir) = snapshot_dir(unwipe, &id) {
             let _ = fs::remove_dir_all(dir);
         }
@@ -510,6 +532,12 @@ fn snap_workspace_locked(
     });
     index.head = Some(id.clone());
     if let Err(err) = index.save(unwipe) {
+        let _ = prune_postgres_templates(
+            canonical_root,
+            &config,
+            std::slice::from_ref(&manifest),
+            &HashSet::new(),
+        );
         if let Ok(dir) = snapshot_dir(unwipe, &id) {
             let _ = fs::remove_dir_all(dir);
         }
@@ -570,6 +598,7 @@ pub fn undo_workspace(
         validated_targets.push((entry, dest));
     }
     validate_sqlite_backups(&unwipe, &target_id, &target_manifest.databases)?;
+    validate_postgres_templates(&canonical_root, &config, &target_manifest.databases)?;
 
     // Warn on git HEAD drift without mutating .git/.
     let current_git = head_info(&canonical_root);
@@ -723,7 +752,7 @@ pub fn undo_workspace(
         }
     }
 
-    let restored_db_summaries = restore_sqlite_dbs(
+    let mut restored_db_summaries = restore_sqlite_dbs(
         &canonical_root,
         &unwipe,
         &target_id,
@@ -731,6 +760,8 @@ pub fn undo_workspace(
         &target_manifest.databases,
         &pre_existing_wal_dbs,
     )?;
+    let pg_summaries = restore_postgres_dbs(&canonical_root, &config, &target_manifest.databases)?;
+    restored_db_summaries.extend(pg_summaries);
 
     let mut updated_index = Index::load(&unwipe)?;
     updated_index.head = Some(target_id.clone());
@@ -867,6 +898,7 @@ pub fn diff_workspace(root: &Path, snap_id: Option<&str>) -> Result<FileDiff> {
     }
 
     diff.sqlite_diffs = diff_sqlite_dbs(&canonical_root, &config, &manifest.databases)?;
+    diff.pg_diffs = diff_postgres_dbs(&canonical_root, &config, &manifest.databases)?;
 
     Ok(diff)
 }
@@ -878,14 +910,15 @@ pub fn prune_snapshots(root: &Path, keep: usize) -> Result<PruneOutcome> {
     let unwipe = unwipe_dir(&canonical_root);
     let _lock = UnwipeLock::acquire(&unwipe)?;
 
-    let _cfg = Config::load(&unwipe)?;
+    let cfg = Config::load(&unwipe)?;
     let mut index = Index::load(&unwipe)?;
     let total = index.snapshots.len();
 
     let drop_count = total.saturating_sub(keep);
 
-    // Collect referenced hashes from surviving manifests BEFORE mutating index or removing snapshots.
+    // Collect referenced hashes and Postgres templates from surviving manifests BEFORE mutating anything.
     let mut referenced = HashSet::new();
+    let mut kept_templates = HashSet::new();
     if let Some(kept) = index.snapshots.get(drop_count..) {
         for summary in kept {
             let m = Manifest::load(&unwipe, &summary.id)?;
@@ -894,8 +927,28 @@ pub fn prune_snapshots(root: &Path, keep: usize) -> Result<PruneOutcome> {
                     referenced.insert(blake3);
                 }
             }
+            for db in m.databases {
+                if db.kind == "postgres"
+                    && let Some(tmpl) = db.artifact
+                {
+                    kept_templates.insert(tmpl);
+                }
+            }
         }
     }
+
+    let mut pruned_manifests = Vec::new();
+    if drop_count > 0
+        && let Some(to_drop) = index.snapshots.get(..drop_count)
+    {
+        for summary in to_drop {
+            if let Ok(m) = Manifest::load(&unwipe, &summary.id) {
+                pruned_manifests.push(m);
+            }
+        }
+    }
+    let removed_pg_templates =
+        prune_postgres_templates(&canonical_root, &cfg, &pruned_manifests, &kept_templates)?;
 
     let mut removed_snapshots = Vec::new();
     if drop_count > 0 {
@@ -940,5 +993,6 @@ pub fn prune_snapshots(root: &Path, keep: usize) -> Result<PruneOutcome> {
         removed_snapshots,
         kept_snapshots: index.snapshots.len(),
         removed_blobs,
+        removed_pg_templates,
     })
 }

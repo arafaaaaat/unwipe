@@ -112,7 +112,8 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
         }
         Command::Diff { snap_id } => {
             let diff = diff_workspace(root, snap_id.as_deref())?;
-            let no_db_changes = diff.sqlite_diffs.iter().all(|d| d.is_empty());
+            let no_db_changes = diff.sqlite_diffs.iter().all(|d| d.is_empty())
+                && diff.pg_diffs.iter().all(|d| d.is_empty());
             if diff.added.is_empty()
                 && diff.modified.is_empty()
                 && diff.deleted.is_empty()
@@ -131,11 +132,16 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
             for p in &diff.deleted {
                 println!("  - {p}");
             }
-            for db in &diff.sqlite_diffs {
+            for (kind, db) in diff
+                .sqlite_diffs
+                .iter()
+                .map(|d| ("sqlite", d))
+                .chain(diff.pg_diffs.iter().map(|d| ("postgres", d)))
+            {
                 if db.is_empty() {
                     continue;
                 }
-                println!("  sqlite({}):", db.name);
+                println!("  {kind}({}):", db.name);
                 for (t, rows) in &db.added_tables {
                     println!("    + table {t} ({rows} rows)");
                 }
@@ -149,10 +155,16 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
         }
         Command::Prune { keep } => {
             let out = prune_snapshots(root, keep)?;
+            let pg = if out.removed_pg_templates > 0 {
+                format!(", {} postgres template(s)", out.removed_pg_templates)
+            } else {
+                String::new()
+            };
             println!(
-                "Pruned {} snapshot(s), {} blob(s) ({} kept)",
+                "Pruned {} snapshot(s), {} blob(s){} ({} kept)",
                 out.removed_snapshots.len(),
                 out.removed_blobs,
+                pg,
                 out.kept_snapshots
             );
         }

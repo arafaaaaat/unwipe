@@ -83,6 +83,15 @@ fn setup_git_monorepo() -> TempDir {
     dir
 }
 
+fn init_files_only(root: &Path) -> unwipe::config::InitSummary {
+    let summary = init_project(root).expect("init");
+    let uw = unwipe_dir(root);
+    let mut cfg = Config::load(&uw).expect("load cfg");
+    cfg.databases.clear();
+    cfg.save(&uw).expect("save cfg");
+    summary
+}
+
 #[test]
 fn gate1_monorepo_files_env_symlinks_and_warm_latency() {
     let dir = setup_git_monorepo();
@@ -112,7 +121,8 @@ fn gate1_monorepo_files_env_symlinks_and_warm_latency() {
         "config.toml leaked secret"
     );
     assert!(!cfg_raw.contains("local-secret-123"));
-    let cfg = Config::load(&unwipe_dir(root)).expect("load config");
+    let uw = unwipe_dir(root);
+    let mut cfg = Config::load(&uw).expect("load config");
     assert!(cfg.databases.iter().any(|d| matches!(
         d,
         DatabaseConfig::Postgres {
@@ -120,6 +130,9 @@ fn gate1_monorepo_files_env_symlinks_and_warm_latency() {
             ..
         }
     )));
+    // File-only test clears auto-detected PG DBs so it runs without a local Postgres daemon.
+    cfg.databases.clear();
+    cfg.save(&uw).expect("save cfg");
 
     let uw_mode = fs::metadata(root.join(".unwipe"))
         .expect("meta")
@@ -232,7 +245,7 @@ fn gate1_monorepo_files_env_symlinks_and_warm_latency() {
 fn gate2_pre_undo_safety_snapshot_is_reversible() {
     let dir = setup_git_monorepo();
     let root = dir.path();
-    init_project(root).expect("init");
+    init_files_only(root);
 
     let s1 = snap_workspace(root, Some("v1".into()), "manual").expect("snap v1");
 
@@ -271,7 +284,7 @@ fn gate2_pre_undo_safety_snapshot_is_reversible() {
 fn gate3_git_head_drift_warns_without_mutating_git() {
     let dir = setup_git_monorepo();
     let root = dir.path();
-    init_project(root).expect("init");
+    init_files_only(root);
 
     let snap = snap_workspace(root, Some("before commit".into()), "manual").expect("snap");
 
@@ -311,7 +324,7 @@ fn gate3_git_head_drift_warns_without_mutating_git() {
 fn gate4_large_file_skip_and_path_traversal_rejection() {
     let dir = setup_git_monorepo();
     let root = dir.path();
-    init_project(root).expect("init");
+    init_files_only(root);
 
     // Lower max_file_size_mb to 1 MB for a fast test
     let uw = unwipe_dir(root);
@@ -415,7 +428,7 @@ fn gate4_large_file_skip_and_path_traversal_rejection() {
 fn gate5_exclusive_advisory_lock_serializes_and_times_out() {
     let dir = setup_git_monorepo();
     let root = dir.path();
-    init_project(root).expect("init");
+    init_files_only(root);
     let uw = unwipe_dir(root);
 
     // 1. Timeout test while another holder owns .unwipe/.lock
@@ -453,7 +466,7 @@ fn gate5_exclusive_advisory_lock_serializes_and_times_out() {
 fn prune_aborts_and_preserves_blobs_on_corrupted_kept_manifest() {
     let dir = setup_git_monorepo();
     let root = dir.path();
-    init_project(root).expect("init");
+    init_files_only(root);
     let uw = unwipe_dir(root);
 
     let s1 = snap_workspace(root, Some("s1".into()), "manual").expect("snap 1");
