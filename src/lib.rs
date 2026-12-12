@@ -172,6 +172,7 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
         }
         Command::Branch(args) => match args.command {
             BranchCommand::Create { name, path } => {
+                let start = std::time::Instant::now();
                 let rec = create_worktree(root, &name, path.as_deref())?;
                 let dbs = if rec.databases.is_empty() {
                     String::new()
@@ -179,13 +180,23 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
                     format!(" [{}]", rec.databases.join(", "))
                 };
                 println!(
-                    "Created worktree '{}' (branch {}) at {}{}",
-                    rec.name, rec.branch, rec.path, dbs
+                    "Created worktree '{}' (branch {}) at {}{} in {}ms",
+                    rec.name,
+                    rec.branch,
+                    rec.path,
+                    dbs,
+                    start.elapsed().as_millis()
                 );
             }
             BranchCommand::Remove { name } => {
+                let start = std::time::Instant::now();
                 let rec = remove_worktree(root, &name)?;
-                println!("Removed worktree '{}' at {}", rec.name, rec.path);
+                println!(
+                    "Removed worktree '{}' at {} in {}ms",
+                    rec.name,
+                    rec.path,
+                    start.elapsed().as_millis()
+                );
             }
             BranchCommand::List => {
                 let wts = list_worktrees(root)?;

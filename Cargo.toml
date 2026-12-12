@@ -7,9 +7,9 @@ description = "Sub-second atomic undo and database branching for local files, SQ
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/arafaaaaat/unwipe"
-keywords = ["cli", "postgres", "sqlite", "git-worktree", "rollback"]
+keywords = ["cli", "undo", "snapshot", "git-worktree", "rollback"]
 categories = ["command-line-utilities", "database", "development-tools"]
-exclude = ["PLAN.md", "AGENTS.md", "RULES.md", "CLAUDE.md", ".unwipe/", "benches/"]
+exclude = ["PLAN.md", "AGENTS.md", "RULES.md", "CLAUDE.md", ".unwipe/", "benches/", ".github/", ".claude/", ".gemini/", ".codex/"]
 
 [dependencies]
 anyhow = "1"
