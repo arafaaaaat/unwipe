@@ -4,6 +4,8 @@
 [![CI](https://github.com/arafaaaaat/unwipe/actions/workflows/ci.yml/badge.svg)](https://github.com/arafaaaaat/unwipe/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/arafaaaaat/unwipe/blob/main/LICENSE)
 
+![unwipe terminal demo](https://raw.githubusercontent.com/arafaaaaat/unwipe/main/assets/demo.gif)
+
 **Sub-second atomic undo for local files, SQLite, and PostgreSQL — plus isolated DB branching for parallel `git worktrees` — built for AI coding agents.**
 
 `unwipe` is a single Rust binary with zero daemon and zero cloud dependencies. When an agent runs `npx prisma migrate reset --force`, drops a table, wipes `.env` files, or spawns parallel `git worktrees`, `unwipe` snapshots and restores your entire local state—tracked files, untracked files, gitignored monorepo `.env*` files, WAL-mode SQLite databases, and local PostgreSQL databases—in tens of milliseconds without touching `git log` or `.git/refs`.
