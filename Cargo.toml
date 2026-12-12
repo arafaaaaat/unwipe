@@ -1,0 +1,13 @@
+[package]
+name = "unwipe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Sub-second atomic undo and database branching for local files, SQLite, and PostgreSQL"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/arafaaaaat/unwipe"
+homepage = "https://github.com/arafaaaaat/unwipe"
+keywords = ["cli", "postgres", "sqlite", "git-worktree", "rollback"]
+categories = ["command-line-utilities", "database", "development-tools"]
+exclude = ["PLAN.md", "AGENTS.md", "RULES.md", "CLAUDE.md", ".unwipe/", "benches/"]
