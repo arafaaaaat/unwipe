@@ -12,21 +12,21 @@ categories = ["command-line-utilities", "database", "development-tools"]
 exclude = ["PLAN.md", "AGENTS.md", "RULES.md", "CLAUDE.md", ".idea/", ".unwipe/", "benches/", ".github/", ".claude/", ".gemini/", ".codex/"]
 
 [dependencies]
-anyhow = "1"
-blake3 = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-clap = { version = "4", features = ["derive"] }
-ignore = "0.4"
+anyhow = "1.0.105"
+blake3 = "1.8.9"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+ignore = "0.4.35"
 reflink-copy = "0.1.34"
-regex = "1"
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["rt", "time"] }
-tokio-postgres = "0.7"
-toml = "0.8"
-url = "2"
+regex = "1.13.2"
+rusqlite = { version = "0.32.1", features = ["bundled", "backup"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt", "time"] }
+tokio-postgres = "0.7.19"
+toml = "0.8.23"
+url = "2.5.9"
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = "3.27.0"

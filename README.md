@@ -1,12 +1,34 @@
 # unwipe
 
-**Sub-second atomic undo for local files, SQLite, and PostgreSQL — plus isolated DB branching for parallel `git worktree`s — built for AI coding agents.**
+[![crates.io](https://img.shields.io/crates/v/unwipe.svg)](https://crates.io/crates/unwipe)
+[![CI](https://github.com/arafaaaaat/unwipe/actions/workflows/ci.yml/badge.svg)](https://github.com/arafaaaaat/unwipe/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/arafaaaaat/unwipe/blob/main/LICENSE)
 
-`unwipe` gives you a single static Rust binary with zero daemon and zero cloud dependencies. When an agent runs `npx prisma migrate reset --force`, drops a table, wipes `.env` files, or spawns parallel `git worktree`s, `unwipe` captures and restores your entire local state—tracked files, untracked files, gitignored monorepo `.env*` files, WAL-mode SQLite databases, and local PostgreSQL databases—in tens of milliseconds without touching `git log` or `.git/refs`.
+**Sub-second atomic undo for local files, SQLite, and PostgreSQL — plus isolated DB branching for parallel `git worktrees` — built for AI coding agents.**
+
+`unwipe` is a single Rust binary with zero daemon and zero cloud dependencies. When an agent runs `npx prisma migrate reset --force`, drops a table, wipes `.env` files, or spawns parallel `git worktrees`, `unwipe` snapshots and restores your entire local state—tracked files, untracked files, gitignored monorepo `.env*` files, WAL-mode SQLite databases, and local PostgreSQL databases—in tens of milliseconds without touching `git log` or `.git/refs`.
+
+```console
+$ unwipe snap "before auth refactor"
+Snapshot 20261212T143012Z_a3f9 saved (102 files, 1 db) in 43 ms
+
+# Agent wipes .env and drops a table
+$ rm .env && sqlite3 app.db "DROP TABLE users;"
+
+$ unwipe diff
+Files:
+  - .env (deleted)
+Databases (app.db):
+  - users (dropped, 10000 rows)
+
+$ unwipe undo
+Saved pre-undo safety snapshot 20261212T143045Z_9c1e
+Restored 20261212T143012Z_a3f9 (102 files, 1 db) in 65 ms
+```
 
 ---
 
-## 30-Second Quickstart
+## Quickstart
 
 ```bash
 cargo install unwipe
@@ -32,7 +54,7 @@ Every `unwipe undo` captures a `pre-undo` safety snapshot first (unless `--no-sa
 
 ## Measured Release Performance
 
-Measured with [`benches/benchmark.sh`](benches/benchmark.sh) (`cargo build --release`) on **Apple M4 (macOS 27.2.1, Darwin arm64)** using APFS copy-on-write reflinks (`reflink-copy`) and Docker `postgres:17`:
+Measured with [`benches/benchmark.sh`](https://github.com/arafaaaaat/unwipe/blob/main/benches/benchmark.sh) (`cargo build --release`) on **Apple M4 (macOS 27.2.1, Darwin arm64)** using APFS copy-on-write reflinks (`reflink-copy`) and Docker `postgres:17`:
 
 | Workload | Operation | Time (ms) |
 |---|---|---|
@@ -44,13 +66,15 @@ Measured with [`benches/benchmark.sh`](benches/benchmark.sh) (`cargo build --rel
 | PostgreSQL 17 (50,000 rows) | `unwipe snap` (`template_db`) | 97 ms |
 | PostgreSQL 17 (50,000 rows) | `unwipe undo` (incl. `pre-undo` snap) | 124 ms |
 
+Even at 50,000 rows, `unwipe` beats raw `pg_dump` / `psql` while handling session termination, workspace files, `.env*` files, and a reversible `pre-undo` safety snapshot in one atomic command.
+
 *Methodology:* SQLite benchmarks used an active WAL-mode database (`10,000` rows) plus 100 TypeScript files and nested `.env` / `apps/web/.env.local` files; `unwipe undo` restored all deleted `.env*` files, modified source files, and a `DROP TABLE users` while taking a `pre-undo` snapshot. PostgreSQL benchmarks timed `pg_dump` / `psql` inside `postgres:17` vs. `unwipe snap` / `unwipe undo` over localhost TCP on a `50,000`-row table (`bench_users`).
 
 ---
 
 ## Parallel Agent Worktree & DB Branching
 
-When multiple AI coding agents work in parallel `git worktree`s, sharing one local database causes schema collisions and corrupted test data. `unwipe branch` isolates every worktree with its own database clone and patched `.env*` files:
+When multiple AI coding agents work in parallel `git worktrees`, sharing one local database causes schema collisions and corrupted test data. `unwipe branch` isolates every worktree with its own database clone and patched `.env*` files:
 
 ```bash
 # Create a worktree at .unwipe/worktrees/agent_1 (or --path <DIR>)
@@ -69,7 +93,7 @@ unwipe branch remove agent-1
 
 ---
 
-## 2026 Agent Harness Integrations
+## AI Agent Hooks (Claude, Gemini, Codex)
 
 Install pre-tool safety hooks and worktree lifecycle hooks using the resolved absolute `unwipe` binary path (safe under sanitized harness `PATH`s and merged idempotently without clobbering existing user hooks):
 
@@ -98,17 +122,17 @@ unwipe hook install all --strict
 - **Private storage & atomic writes:** `.unwipe/`, `.unwipe/blobs/`, and `.unwipe/snapshots/` are created with `0700` permissions on Unix. All metadata, blobs, and restored files use sibling temp files + `sync_all` + atomic `rename`.
 - **No raw copies of live SQLite or Postgres:** SQLite snapshots use `rusqlite::backup::Backup` (`SQLITE_OPEN_READ_WRITE` + `5000ms` `busy_timeout`, `READ_ONLY` permission fallback) and clear stale `-wal`/`-shm` sidecars on restore. PostgreSQL uses `template_db` with `pg_terminate_backend` + `pg_stat_activity` polling.
 - **Path-traversal & symlink defense:** Uses `symlink_metadata` everywhere, rejects `..` / root / prefix / symlinked ancestor escapes before touching disk on `undo`, masks restored Unix modes with `& 0o777`, and skips files exceeding `max_file_size_mb` (default `50 MB`) without deleting them on restore.
-- **Memory & subprocess hardening:** `#![forbid(unsafe_code)]`, exclusive `.unwipe/.lock` advisory locking via `std::fs::File::try_lock`, `1 MiB` hook `stdin` cap, no shell (`sh -c`) spawns, and explicit `.stdout(Stdio::piped())` / `Stdio::null()` on all child processes.
+- **Memory & subprocess hardening:** `#![forbid(unsafe_code)]`, exclusive `.unwipe/.lock` advisory locking via `std::fs::File::try_lock`, `1 MiB` hook `stdin` cap, no shell (`sh -c`) spawns, and explicit `.stdout(Stdio::piped())` / `.stderr(Stdio::piped())` / `.stdin(Stdio::null())` on all child processes.
 
 ---
 
-## v0.1 Scope Note
+## v0.1 Scope
 
 - PostgreSQL v0.1 supports `mode = "template_db"` only (using `STRATEGY FILE_COPY` on PostgreSQL 15+ and omitting it below 15). Because `template_db` terminates active dev connections to the target DB during snapshot/restore, hooks only trigger on mutating/destructive commands.
-- Opt-in `docker_cow` for multi-gigabyte bind-mounted Postgres volumes, additional database drivers (MySQL/Redis/MongoDB), and an interactive TUI timeline are deferred to v0.2.
+- Opt-in `docker_cow` for multi-gigabyte bind-mounted Postgres volumes, additional database drivers (MySQL/Redis/MongoDB), and an interactive TUI timeline are planned for v0.2.
 
 ---
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/arafaaaaat/unwipe/blob/main/LICENSE).
