@@ -46,10 +46,23 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
                 .as_deref()
                 .map(|m| format!(" \"{m}\""))
                 .unwrap_or_default();
+            let dbs = if out.manifest.databases.is_empty() {
+                String::new()
+            } else {
+                let joined = out
+                    .manifest
+                    .databases
+                    .iter()
+                    .map(|d| d.summary.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" + {joined}")
+            };
             println!(
-                "Snapshot {} ({} files){} in {}ms",
+                "Snapshot {} ({} files{}){} in {}ms",
                 out.manifest.id,
                 out.manifest.files.len(),
+                dbs,
                 msg,
                 out.elapsed_ms
             );
@@ -87,15 +100,25 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
             if let Some(safety_id) = &out.safety_snap_id {
                 println!("Saved pre-undo safety snapshot {safety_id}");
             }
+            let dbs = if out.restored_db_summaries.is_empty() {
+                String::new()
+            } else {
+                format!(" + {}", out.restored_db_summaries.join(", "))
+            };
             println!(
-                "Restored {} ({} files written, {} removed) in {}ms",
-                out.target_id, out.restored_files, out.deleted_files, out.elapsed_ms
+                "Restored {} ({} files written, {} removed{}) in {}ms",
+                out.target_id, out.restored_files, out.deleted_files, dbs, out.elapsed_ms
             );
         }
         Command::Diff { snap_id } => {
             let diff = diff_workspace(root, snap_id.as_deref())?;
-            if diff.added.is_empty() && diff.modified.is_empty() && diff.deleted.is_empty() {
-                println!("No file changes since {}", diff.target_id);
+            let no_db_changes = diff.sqlite_diffs.iter().all(|d| d.is_empty());
+            if diff.added.is_empty()
+                && diff.modified.is_empty()
+                && diff.deleted.is_empty()
+                && no_db_changes
+            {
+                println!("No changes since {}", diff.target_id);
                 return Ok(());
             }
             println!("Diff against {}:", diff.target_id);
@@ -107,6 +130,21 @@ pub fn run_in(root: &Path, cli: Cli) -> Result<()> {
             }
             for p in &diff.deleted {
                 println!("  - {p}");
+            }
+            for db in &diff.sqlite_diffs {
+                if db.is_empty() {
+                    continue;
+                }
+                println!("  sqlite({}):", db.name);
+                for (t, rows) in &db.added_tables {
+                    println!("    + table {t} ({rows} rows)");
+                }
+                for (t, rows) in &db.dropped_tables {
+                    println!("    - table {t} ({rows} rows)");
+                }
+                for (t, old_rows, new_rows) in &db.changed_tables {
+                    println!("    ~ table {t} ({old_rows} -> {new_rows} rows)");
+                }
             }
         }
         Command::Prune { keep } => {

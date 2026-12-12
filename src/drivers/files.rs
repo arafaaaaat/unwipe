@@ -8,6 +8,10 @@ use chrono::Utc;
 use ignore::WalkBuilder;
 
 use crate::config::Config;
+use crate::drivers::sqlite::{
+    SqliteDiff, active_wal_sidecar_dbs, diff_sqlite_dbs, excluded_sqlite_rel_paths,
+    restore_sqlite_dbs, snap_sqlite_dbs, validate_sqlite_backups,
+};
 use crate::error::UnwipeError;
 use crate::git::head_info;
 use crate::manifest::{
@@ -31,6 +35,7 @@ pub struct UndoOutcome {
     pub safety_snap_id: Option<String>,
     pub restored_files: usize,
     pub deleted_files: usize,
+    pub restored_db_summaries: Vec<String>,
     pub head_drift_warning: Option<String>,
     pub elapsed_ms: u128,
 }
@@ -41,6 +46,7 @@ pub struct FileDiff {
     pub added: Vec<String>,
     pub modified: Vec<String>,
     pub deleted: Vec<String>,
+    pub sqlite_diffs: Vec<SqliteDiff>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -198,6 +204,7 @@ fn collect_workspace_entries(
 ) -> Result<BTreeMap<String, ObservedEntry>> {
     let mut entries = BTreeMap::new();
     let exclude = config.files.exclude.clone();
+    let excluded_sqlite = excluded_sqlite_rel_paths(config);
 
     // Pass 1: respect .gitignore while skipping excluded dirs and not following symlinks.
     let walker = WalkBuilder::new(canonical_root)
@@ -226,7 +233,7 @@ fn collect_workspace_entries(
             Ok(e) => e,
             Err(_) => continue,
         };
-        record_walk_entry(canonical_root, entry.path(), &mut entries)?;
+        record_walk_entry(canonical_root, entry.path(), &excluded_sqlite, &mut entries)?;
     }
 
     // Pass 2: explicitly capture gitignored monorepo config/env files matching include_ignored.
@@ -269,7 +276,7 @@ fn collect_workspace_entries(
                 continue;
             };
             if include_set.contains(name) {
-                record_walk_entry(canonical_root, path, &mut entries)?;
+                record_walk_entry(canonical_root, path, &excluded_sqlite, &mut entries)?;
             }
         }
     }
@@ -280,6 +287,7 @@ fn collect_workspace_entries(
 fn record_walk_entry(
     canonical_root: &Path,
     abs_path: &Path,
+    excluded_sqlite: &HashSet<String>,
     out: &mut BTreeMap<String, ObservedEntry>,
 ) -> Result<()> {
     let Ok(rel) = abs_path.strip_prefix(canonical_root) else {
@@ -297,7 +305,7 @@ fn record_walk_entry(
     }
 
     let rel_path = normalize_rel_path(rel)?;
-    if out.contains_key(&rel_path) {
+    if excluded_sqlite.contains(&rel_path) || out.contains_key(&rel_path) {
         return Ok(());
     }
 
@@ -456,6 +464,22 @@ fn snap_workspace_locked(
     };
     let git = head_info(canonical_root);
 
+    let db_metas =
+        match snap_sqlite_dbs(canonical_root, unwipe, &id, &config, trigger == "pre-undo") {
+            Ok(metas) => metas,
+            Err(err) => {
+                if let Ok(dir) = snapshot_dir(unwipe, &id) {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(err);
+            }
+        };
+    let db_summary = db_metas
+        .iter()
+        .map(|d| d.summary.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+
     let manifest = Manifest {
         id: id.clone(),
         created_at: now.to_rfc3339(),
@@ -465,10 +489,15 @@ fn snap_workspace_locked(
         git_branch: git.branch.clone(),
         files,
         skipped_large_files,
-        databases: Vec::new(),
+        databases: db_metas,
     };
 
-    manifest.save(unwipe)?;
+    if let Err(err) = manifest.save(unwipe) {
+        if let Ok(dir) = snapshot_dir(unwipe, &id) {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(err);
+    }
 
     index.snapshots.push(SnapshotSummary {
         id: id.clone(),
@@ -477,10 +506,15 @@ fn snap_workspace_locked(
         message,
         trigger: trigger.to_string(),
         file_count: manifest.files.len(),
-        db_summary: String::new(),
+        db_summary,
     });
-    index.head = Some(id);
-    index.save(unwipe)?;
+    index.head = Some(id.clone());
+    if let Err(err) = index.save(unwipe) {
+        if let Ok(dir) = snapshot_dir(unwipe, &id) {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(err);
+    }
     new_cache.save(unwipe)?;
 
     Ok(SnapOutcome {
@@ -519,7 +553,7 @@ pub fn undo_workspace(
     let target_manifest = Manifest::load(&unwipe, &target_id)?;
     let blobs = BlobStore::open(&unwipe)?;
 
-    // Validate all target paths and verify required blobs BEFORE mutating disk.
+    // Validate all target paths and verify required blobs + DB backups BEFORE mutating disk.
     let mut validated_targets = Vec::with_capacity(target_manifest.files.len());
     for entry in &target_manifest.files {
         let dest = validate_safe_rel_path(&canonical_root, &entry.path)?;
@@ -535,6 +569,7 @@ pub fn undo_workspace(
         }
         validated_targets.push((entry, dest));
     }
+    validate_sqlite_backups(&unwipe, &target_id, &target_manifest.databases)?;
 
     // Warn on git HEAD drift without mutating .git/.
     let current_git = head_info(&canonical_root);
@@ -559,6 +594,8 @@ pub fn undo_workspace(
     if let Some(warn) = &head_drift_warning {
         eprintln!("{warn}");
     }
+
+    let pre_existing_wal_dbs = active_wal_sidecar_dbs(&canonical_root, &config)?;
 
     let safety_snap = if no_safety_snap {
         None
@@ -686,6 +723,15 @@ pub fn undo_workspace(
         }
     }
 
+    let restored_db_summaries = restore_sqlite_dbs(
+        &canonical_root,
+        &unwipe,
+        &target_id,
+        &config,
+        &target_manifest.databases,
+        &pre_existing_wal_dbs,
+    )?;
+
     let mut updated_index = Index::load(&unwipe)?;
     updated_index.head = Some(target_id.clone());
     updated_index.save(&unwipe)?;
@@ -696,6 +742,7 @@ pub fn undo_workspace(
         safety_snap_id: safety_snap.map(|m| m.id),
         restored_files,
         deleted_files,
+        restored_db_summaries,
         head_drift_warning,
         elapsed_ms: start.elapsed().as_millis(),
     })
@@ -818,6 +865,8 @@ pub fn diff_workspace(root: &Path, snap_id: Option<&str>) -> Result<FileDiff> {
             diff.deleted.push((*rel_path).to_string());
         }
     }
+
+    diff.sqlite_diffs = diff_sqlite_dbs(&canonical_root, &config, &manifest.databases)?;
 
     Ok(diff)
 }
